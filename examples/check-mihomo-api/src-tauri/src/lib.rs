@@ -23,6 +23,7 @@ pub fn run() {
         .init();
 
     tauri::Builder::default()
+        .runtime(tauri_runtime_wry::Wry::default())
         .plugin(
             tauri_plugin_mihomo::Builder::new()
                 .protocol(Protocol::LocalSocket)
