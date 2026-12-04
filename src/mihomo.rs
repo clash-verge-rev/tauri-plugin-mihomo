@@ -14,7 +14,7 @@ use http::{
 };
 use log::log_enabled;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
-use reqwest::{Method, RequestBuilder};
+use reqwest::{Method, RequestBuilder, StatusCode};
 use serde_json::json;
 use tauri::ipc::InvokeResponseBody;
 use tokio_tungstenite::{
@@ -82,6 +82,17 @@ where
         on_message(channel_body_to_text_bytes(data));
         true
     }
+}
+
+async fn parse_proxy_delay(response: reqwest::Response) -> Result<ProxyDelay> {
+    let status = response.status();
+    if status == StatusCode::GATEWAY_TIMEOUT {
+        return Ok(ProxyDelay { delay: 0 });
+    }
+    if !status.is_success() {
+        ret_failed_resp!("proxy latency request returned HTTP {status}");
+    }
+    Ok(response.json::<ProxyDelay>().await?)
 }
 
 #[derive(serde::Deserialize)]
@@ -890,19 +901,7 @@ impl Mihomo {
             .timeout(req_timeout)
             .send()
             .await?;
-        if !response.status().is_success() {
-            // maybe proxy delay is timeout response, try parse it.
-            match response.json::<ErrorResponse>().await {
-                Ok(err_res) => {
-                    log::debug!("healthcheck node[{}] error: {}", proxy_name, err_res.message);
-                    return Ok(ProxyDelay { delay: 0 });
-                }
-                Err(e) => {
-                    ret_failed_resp!("healthcheck node[{}] failed, {}", proxy_name, e);
-                }
-            }
-        }
-        Ok(response.json::<ProxyDelay>().await?)
+        parse_proxy_delay(response).await
     }
 
     /// 获取所有代理信息
@@ -992,22 +991,7 @@ impl Mihomo {
             .timeout(req_timeout)
             .send()
             .await?;
-        if !response.status().is_success() {
-            match response.json::<ErrorResponse>().await {
-                Ok(err_res) => {
-                    log::debug!(
-                        "delay proxy[{}], mark it timeout, response error message: {}",
-                        proxy_name,
-                        err_res.message
-                    );
-                    return Ok(ProxyDelay { delay: 0 });
-                }
-                Err(e) => {
-                    ret_failed_resp!("delay proxy[{}] failed, {}", proxy_name, e);
-                }
-            }
-        }
-        Ok(response.json::<ProxyDelay>().await?)
+        parse_proxy_delay(response).await
     }
 
     /// 获取所有规则信息
@@ -1209,6 +1193,36 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
+
+    #[tokio::test]
+    async fn proxy_delay_preserves_controller_errors_and_timeouts() -> Result<()> {
+        let response = |status: StatusCode, body: &'static str| {
+            http::Response::builder()
+                .status(status)
+                .body(body)
+                .map(reqwest::Response::from)
+        };
+        assert_eq!(
+            parse_proxy_delay(response(StatusCode::OK, r#"{"delay":43}"#)?)
+                .await?
+                .delay,
+            43
+        );
+        let error_body = r#"{"message":"Request failed"}"#;
+        assert_eq!(
+            parse_proxy_delay(response(StatusCode::GATEWAY_TIMEOUT, error_body)?)
+                .await?
+                .delay,
+            0
+        );
+        for status in [StatusCode::NOT_FOUND, StatusCode::SERVICE_UNAVAILABLE] {
+            assert!(matches!(
+                parse_proxy_delay(response(status, error_body)?).await,
+                Err(Error::FailedResponse(message)) if message.contains(status.as_str())
+            ));
+        }
+        Ok(())
+    }
 
     #[derive(serde::Serialize)]
     #[serde(tag = "type", content = "data")]
