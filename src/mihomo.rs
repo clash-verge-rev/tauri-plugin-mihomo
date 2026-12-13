@@ -86,8 +86,7 @@ where
 
 #[derive(serde::Deserialize)]
 struct ConnectionsCount {
-    #[serde(default)]
-    connections: Vec<serde::de::IgnoredAny>,
+    connections: Option<Vec<serde::de::IgnoredAny>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -104,7 +103,7 @@ fn connections_count_body(count: usize) -> InvokeResponseBody {
 // to trigger reconnection.
 fn connections_count_forward_body(text: &str) -> InvokeResponseBody {
     match serde_json::from_str::<ConnectionsCount>(text) {
-        Ok(count) => connections_count_body(count.connections.len()),
+        Ok(count) => connections_count_body(count.connections.as_deref().unwrap_or_default().len()),
         Err(_) => text_channel_body(text),
     }
 }
@@ -1317,6 +1316,12 @@ mod tests {
     }
 
     #[test]
+    fn null_connections_emit_zero_without_snapshot_fields() {
+        let body = connections_count_forward_body(r#"{"connections":null,"memory":123}"#);
+        assert!(matches!(body, InvokeResponseBody::Json(text) if text == r#"{"count":0}"#));
+    }
+
+    #[test]
     fn connections_count_preserves_fallback_and_json_shapes() {
         #[derive(serde::Deserialize)]
         struct PreviousCount {
@@ -1327,7 +1332,6 @@ mod tests {
             r#"{"connections":[]}"#,
             r#"{"connections":[null,1,{},[1,2],"é"]}"#,
             "{}",
-            r#"{"connections":null}"#,
             r#"{"connections":1}"#,
             r#"{"connections":[],"connections":[{}]}"#,
             "[[]]",

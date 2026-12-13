@@ -1,10 +1,13 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import {
   BaseConfig,
+  Connection,
   Connections,
   CoreUpdaterChannel,
   Groups,
+  Log,
   LogLevel,
+  Memory,
   MihomoVersion,
   Proxies,
   Proxy,
@@ -13,6 +16,7 @@ import {
   ProxyProviders,
   RuleProviders,
   Rules,
+  Traffic,
 } from "./bindings";
 
 export * from "./bindings";
@@ -383,140 +387,138 @@ export async function clearAllWsConnections(): Promise<void> {
   await invoke<void>("plugin:mihomo|clear_all_ws_connections");
 }
 
-export interface MessageKind<T, D> {
-  type: T;
-  data: D;
-}
+// WebSocket frames bypass Rust's enum and field-name conversions.
+export type ConnectionFrame = Pick<Connections, "downloadTotal" | "uploadTotal"> & {
+  connections: Array<
+    Pick<Connection, "id" | "upload" | "download" | "start" | "chains" | "rule" | "rulePayload"> & {
+      metadata: Pick<Connection["metadata"], "host" | "sourceIP" | "sourcePort" | "destinationPort"> & {
+        network: string;
+        type: string;
+        destinationIP?: string;
+        remoteDestination?: string;
+        process?: string;
+        processPath?: string;
+      };
+    }
+  > | null;
+};
 
-export type Message = MessageKind<"Text", string>;
-
-type ChannelMessage = string | object | Message;
-
-function isMessageKind(message: ChannelMessage): message is Message {
-  if (
-    typeof message !== "object" ||
-    message === null ||
-    Array.isArray(message)
-  ) {
-    return false;
+function notify<T>(listeners: Set<(data: T) => void>, data: T) {
+  for (const listener of listeners) {
+    try {
+      listener(data);
+    } catch (error) {
+      // Tauri advances the channel sequence only after the callback returns.
+      console.error("Mihomo WebSocket listener failed", error);
+    }
   }
-
-  const value = message as Partial<Message>;
-  return value.type === "Text" && typeof value.data === "string";
 }
 
-function normalizeWebSocketMessage(message: ChannelMessage): Message {
-  if (isMessageKind(message)) {
-    return message;
-  }
-  if (typeof message === "string") {
-    return { type: "Text", data: message };
-  }
-
-  // A Json channel body arrives as an already-parsed object; re-serialize it to
-  // keep the public Text-message contract (consumers JSON.parse message.data).
-  return { type: "Text", data: JSON.stringify(message) };
-}
-
-function dispatchWebSocketMessage(
-  listeners: Set<(arg: Message) => void>,
-  message: ChannelMessage,
-): void {
-  const normalizedMessage = normalizeWebSocketMessage(message);
-  listeners.forEach((listener) => {
-    listener(normalizedMessage);
-  });
-}
-
-async function openWebSocketCommand(
-  command: string,
-  args: Record<string, unknown> = {},
-): Promise<MihomoWebSocket> {
-  const listeners: Set<(arg: Message) => void> = new Set();
-  const onMessage = new Channel<ChannelMessage>();
-  onMessage.onmessage = (message: ChannelMessage): void => {
-    dispatchWebSocketMessage(listeners, message);
-  };
-
-  const id = await invoke<string>(`plugin:mihomo|${command}`, {
-    ...args,
-    onMessage,
-  });
-  return new MihomoWebSocket(id, listeners);
-}
-
-export class MihomoWebSocket {
-  id: string;
+/** All listeners share the same frame; treat nested data as read-only. */
+export class MihomoWebSocket<T extends object = object> {
   private closed = false;
-  private readonly listeners: Set<(arg: Message) => void>;
 
   private static instances = new Set<MihomoWebSocket>();
 
-  constructor(id: string, listeners: Set<(arg: Message) => void>) {
-    this.id = id;
-    this.listeners = listeners;
+  private constructor(
+    readonly id: string,
+    readonly addListener: (cb: (data: Readonly<T>) => void) => () => void,
+    readonly addErrorListener: (cb: (error: string) => void) => () => void,
+    private readonly clearListeners: () => void,
+  ) {}
+
+  private static async open<T extends object>(
+    command: string,
+    args: Record<string, unknown> = {},
+  ) {
+    const listeners = new Set<(data: Readonly<T>) => void>();
+    const errors = new Set<(error: string) => void>();
+    let pendingError: string | undefined;
+    let closed = false;
+    const onMessage = new Channel<T | string>((message) => {
+      if (closed) return;
+      if (typeof message === "string") {
+        if (!errors.size && message.startsWith("Websocket error")) {
+          pendingError = message;
+        }
+        notify(errors, message);
+      } else if (message && typeof message === "object" && !Array.isArray(message)) {
+        if (
+          command === "ws_connections_count" &&
+          (!("count" in message) || typeof message.count !== "number")
+        ) return;
+        notify(listeners, message);
+      }
+    });
+    const id = await invoke<string>(`plugin:mihomo|${command}`, {
+      ...args,
+      onMessage,
+    });
+    const instance = new MihomoWebSocket<T>(
+      id,
+      (cb) => {
+        listeners.add(cb);
+        return () => {
+          listeners.delete(cb);
+        };
+      },
+      (cb) => {
+        errors.add(cb);
+        if (pendingError !== undefined) {
+          const error = pendingError;
+          pendingError = undefined;
+          notify(errors, error);
+        }
+        return () => {
+          errors.delete(cb);
+        };
+      },
+      () => {
+        closed = true;
+        listeners.clear();
+        errors.clear();
+        pendingError = undefined;
+      },
+    );
+    MihomoWebSocket.instances.add(instance);
+    return instance;
   }
 
   /**
    * 创建一个新的 WebSocket 连接，用于 Mihomo 的流量监控
    * @returns WebSocket 实例
    */
-  static async connect_traffic(): Promise<MihomoWebSocket> {
-    const instance = await openWebSocketCommand("ws_traffic");
-    MihomoWebSocket.instances.add(instance);
-    return instance;
+  static async connect_traffic() {
+    return MihomoWebSocket.open<Traffic>("ws_traffic");
   }
 
   /**
    * 创建一个新的 WebSocket 连接，用于 Mihomo 的内存监控
    * @returns WebSocket 实例
    */
-  static async connect_memory(): Promise<MihomoWebSocket> {
-    const instance = await openWebSocketCommand("ws_memory");
-    MihomoWebSocket.instances.add(instance);
-    return instance;
+  static async connect_memory() {
+    return MihomoWebSocket.open<Memory>("ws_memory");
   }
 
   /**
    * 创建一个新的 WebSocket 连接，用于 Mihomo 的连接监控
    * @returns WebSocket 实例
    */
-  static async connect_connections(): Promise<MihomoWebSocket> {
-    const instance = await openWebSocketCommand("ws_connections");
-    MihomoWebSocket.instances.add(instance);
-    return instance;
+  static async connect_connections() {
+    return MihomoWebSocket.open<ConnectionFrame>("ws_connections");
   }
 
-  /**
-   * 创建一个新的 WebSocket 连接，仅推送活跃连接数量（不含具体连接数据），
-   * 消息 data 为 '{"count":N}' 形式的 JSON 文本
-   * @returns WebSocket 实例
-   */
-  static async connect_connections_count(): Promise<MihomoWebSocket> {
-    const instance = await openWebSocketCommand("ws_connections_count");
-    MihomoWebSocket.instances.add(instance);
-    return instance;
+  /** Subscribe to active connection counts without full snapshots. */
+  static async connect_connections_count() {
+    return MihomoWebSocket.open<{ count: number }>("ws_connections_count");
   }
 
   /**
    * 创建一个新的 WebSocket 连接，用于 Mihomo 的日志监控
    * @returns WebSocket 实例
    */
-  static async connect_logs(level: LogLevel): Promise<MihomoWebSocket> {
-    const instance = await openWebSocketCommand("ws_logs", { level });
-    MihomoWebSocket.instances.add(instance);
-    return instance;
-  }
-
-  /**
-   * 添加处理 WebSocket 连接后接受的数据的回调函数
-   * @param cb 回调函数
-   */
-  addListener(cb: (arg: Message) => void): () => void {
-    this.listeners.add(cb);
-    return () => {
-      this.listeners.delete(cb);
-    };
+  static async connect_logs(level: LogLevel) {
+    return MihomoWebSocket.open<Log>("ws_logs", { level });
   }
 
   /**
@@ -527,7 +529,7 @@ export class MihomoWebSocket {
     this.closed = true;
 
     // 立即断开 JS 强引用，不等待 IPC
-    this.listeners.clear();
+    this.clearListeners();
     MihomoWebSocket.instances.delete(this);
 
     try {

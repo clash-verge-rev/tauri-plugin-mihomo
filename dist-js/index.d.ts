@@ -1,4 +1,4 @@
-import { BaseConfig, Connections, CoreUpdaterChannel, Groups, LogLevel, MihomoVersion, Proxies, Proxy, ProxyDelay, ProxyProvider, ProxyProviders, RuleProviders, Rules } from "./bindings";
+import { BaseConfig, Connection, Connections, CoreUpdaterChannel, Groups, Log, LogLevel, Memory, MihomoVersion, Proxies, Proxy, ProxyDelay, ProxyProvider, ProxyProviders, RuleProviders, Rules, Traffic } from "./bindings";
 export * from "./bindings";
 export type MihomoGroupDelay = Record<string, number>;
 /**
@@ -187,48 +187,52 @@ export declare function upgradeGeo(): Promise<void>;
  * 清除 Rust 侧中所有的 WebSocket 连接
  */
 export declare function clearAllWsConnections(): Promise<void>;
-export interface MessageKind<T, D> {
-    type: T;
-    data: D;
-}
-export type Message = MessageKind<"Text", string>;
-export declare class MihomoWebSocket {
-    id: string;
+export type ConnectionFrame = Pick<Connections, "downloadTotal" | "uploadTotal"> & {
+    connections: Array<Pick<Connection, "id" | "upload" | "download" | "start" | "chains" | "rule" | "rulePayload"> & {
+        metadata: Pick<Connection["metadata"], "host" | "sourceIP" | "sourcePort" | "destinationPort"> & {
+            network: string;
+            type: string;
+            destinationIP?: string;
+            remoteDestination?: string;
+            process?: string;
+            processPath?: string;
+        };
+    }> | null;
+};
+/** All listeners share the same frame; treat nested data as read-only. */
+export declare class MihomoWebSocket<T extends object = object> {
+    readonly id: string;
+    readonly addListener: (cb: (data: Readonly<T>) => void) => () => void;
+    readonly addErrorListener: (cb: (error: string) => void) => () => void;
+    private readonly clearListeners;
     private closed;
-    private readonly listeners;
     private static instances;
-    constructor(id: string, listeners: Set<(arg: Message) => void>);
+    private constructor();
+    private static open;
     /**
      * 创建一个新的 WebSocket 连接，用于 Mihomo 的流量监控
      * @returns WebSocket 实例
      */
-    static connect_traffic(): Promise<MihomoWebSocket>;
+    static connect_traffic(): Promise<MihomoWebSocket<Traffic>>;
     /**
      * 创建一个新的 WebSocket 连接，用于 Mihomo 的内存监控
      * @returns WebSocket 实例
      */
-    static connect_memory(): Promise<MihomoWebSocket>;
+    static connect_memory(): Promise<MihomoWebSocket<Memory>>;
     /**
      * 创建一个新的 WebSocket 连接，用于 Mihomo 的连接监控
      * @returns WebSocket 实例
      */
-    static connect_connections(): Promise<MihomoWebSocket>;
-    /**
-     * 创建一个新的 WebSocket 连接，仅推送活跃连接数量（不含具体连接数据），
-     * 消息 data 为 '{"count":N}' 形式的 JSON 文本
-     * @returns WebSocket 实例
-     */
-    static connect_connections_count(): Promise<MihomoWebSocket>;
+    static connect_connections(): Promise<MihomoWebSocket<ConnectionFrame>>;
+    /** Subscribe to active connection counts without full snapshots. */
+    static connect_connections_count(): Promise<MihomoWebSocket<{
+        count: number;
+    }>>;
     /**
      * 创建一个新的 WebSocket 连接，用于 Mihomo 的日志监控
      * @returns WebSocket 实例
      */
-    static connect_logs(level: LogLevel): Promise<MihomoWebSocket>;
-    /**
-     * 添加处理 WebSocket 连接后接受的数据的回调函数
-     * @param cb 回调函数
-     */
-    addListener(cb: (arg: Message) => void): () => void;
+    static connect_logs(level: LogLevel): Promise<MihomoWebSocket<Log>>;
     /**
      * 关闭 WebSocket 连接
      */
@@ -237,5 +241,5 @@ export declare class MihomoWebSocket {
      * 清理全部的 websocket 连接资源
      */
     static cleanupAll(): Promise<void>;
-    static get_all_instances(): Promise<MihomoWebSocket[]>;
+    static get_all_instances(): Promise<MihomoWebSocket<object>[]>;
 }
