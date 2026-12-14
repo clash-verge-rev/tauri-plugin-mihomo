@@ -296,105 +296,106 @@ async function upgradeGeo() {
 async function clearAllWsConnections() {
     await invoke("plugin:mihomo|clear_all_ws_connections");
 }
-function isMessageKind(message) {
-    if (typeof message !== "object" ||
-        message === null ||
-        Array.isArray(message)) {
-        return false;
+function notify(listeners, data) {
+    for (const listener of listeners) {
+        try {
+            listener(data);
+        }
+        catch (error) {
+            // Tauri advances the channel sequence only after the callback returns.
+            console.error("Mihomo WebSocket listener failed", error);
+        }
     }
-    const value = message;
-    return value.type === "Text" && typeof value.data === "string";
 }
-function normalizeWebSocketMessage(message) {
-    if (isMessageKind(message)) {
-        return message;
-    }
-    if (typeof message === "string") {
-        return { type: "Text", data: message };
-    }
-    // A Json channel body arrives as an already-parsed object; re-serialize it to
-    // keep the public Text-message contract (consumers JSON.parse message.data).
-    return { type: "Text", data: JSON.stringify(message) };
-}
-function dispatchWebSocketMessage(listeners, message) {
-    const normalizedMessage = normalizeWebSocketMessage(message);
-    listeners.forEach((listener) => {
-        listener(normalizedMessage);
-    });
-}
-async function openWebSocketCommand(command, args = {}) {
-    const listeners = new Set();
-    const onMessage = new Channel();
-    onMessage.onmessage = (message) => {
-        dispatchWebSocketMessage(listeners, message);
-    };
-    const id = await invoke(`plugin:mihomo|${command}`, {
-        ...args,
-        onMessage,
-    });
-    return new MihomoWebSocket(id, listeners);
-}
+/** All listeners share the same frame; treat nested data as read-only. */
 class MihomoWebSocket {
-    constructor(id, listeners) {
-        this.closed = false;
+    constructor(id, addListener, addErrorListener, clearListeners) {
         this.id = id;
-        this.listeners = listeners;
+        this.addListener = addListener;
+        this.addErrorListener = addErrorListener;
+        this.clearListeners = clearListeners;
+        this.closed = false;
+    }
+    static async open(command, args = {}) {
+        const listeners = new Set();
+        const errors = new Set();
+        let pendingError;
+        let closed = false;
+        const onMessage = new Channel((message) => {
+            if (closed)
+                return;
+            if (typeof message === "string") {
+                if (!errors.size && message.startsWith("Websocket error")) {
+                    pendingError = message;
+                }
+                notify(errors, message);
+            }
+            else if (message && typeof message === "object" && !Array.isArray(message)) {
+                if (command === "ws_connections_count" &&
+                    (!("count" in message) || typeof message.count !== "number"))
+                    return;
+                notify(listeners, message);
+            }
+        });
+        const id = await invoke(`plugin:mihomo|${command}`, {
+            ...args,
+            onMessage,
+        });
+        const instance = new MihomoWebSocket(id, (cb) => {
+            listeners.add(cb);
+            return () => {
+                listeners.delete(cb);
+            };
+        }, (cb) => {
+            errors.add(cb);
+            if (pendingError !== undefined) {
+                const error = pendingError;
+                pendingError = undefined;
+                notify(errors, error);
+            }
+            return () => {
+                errors.delete(cb);
+            };
+        }, () => {
+            closed = true;
+            listeners.clear();
+            errors.clear();
+            pendingError = undefined;
+        });
+        MihomoWebSocket.instances.add(instance);
+        return instance;
     }
     /**
      * 创建一个新的 WebSocket 连接，用于 Mihomo 的流量监控
      * @returns WebSocket 实例
      */
     static async connect_traffic() {
-        const instance = await openWebSocketCommand("ws_traffic");
-        MihomoWebSocket.instances.add(instance);
-        return instance;
+        return MihomoWebSocket.open("ws_traffic");
     }
     /**
      * 创建一个新的 WebSocket 连接，用于 Mihomo 的内存监控
      * @returns WebSocket 实例
      */
     static async connect_memory() {
-        const instance = await openWebSocketCommand("ws_memory");
-        MihomoWebSocket.instances.add(instance);
-        return instance;
+        return MihomoWebSocket.open("ws_memory");
     }
     /**
      * 创建一个新的 WebSocket 连接，用于 Mihomo 的连接监控
      * @returns WebSocket 实例
      */
     static async connect_connections() {
-        const instance = await openWebSocketCommand("ws_connections");
-        MihomoWebSocket.instances.add(instance);
-        return instance;
+        return MihomoWebSocket.open("ws_connections");
     }
-    /**
-     * 创建一个新的 WebSocket 连接，仅推送活跃连接数量（不含具体连接数据），
-     * 消息 data 为 '{"count":N}' 形式的 JSON 文本
-     * @returns WebSocket 实例
-     */
+    /** Subscribe to active connection counts without full snapshots. */
     static async connect_connections_count() {
-        const instance = await openWebSocketCommand("ws_connections_count");
-        MihomoWebSocket.instances.add(instance);
-        return instance;
+        return MihomoWebSocket.open("ws_connections_count");
     }
     /**
      * 创建一个新的 WebSocket 连接，用于 Mihomo 的日志监控
      * @returns WebSocket 实例
      */
     static async connect_logs(level) {
-        const instance = await openWebSocketCommand("ws_logs", { level });
-        MihomoWebSocket.instances.add(instance);
-        return instance;
-    }
-    /**
-     * 添加处理 WebSocket 连接后接受的数据的回调函数
-     * @param cb 回调函数
-     */
-    addListener(cb) {
-        this.listeners.add(cb);
-        return () => {
-            this.listeners.delete(cb);
-        };
+        return MihomoWebSocket.open("ws_logs", { level });
     }
     /**
      * 关闭 WebSocket 连接
@@ -404,7 +405,7 @@ class MihomoWebSocket {
             return;
         this.closed = true;
         // 立即断开 JS 强引用，不等待 IPC
-        this.listeners.clear();
+        this.clearListeners();
         MihomoWebSocket.instances.delete(this);
         try {
             await invoke("plugin:mihomo|ws_disconnect", {

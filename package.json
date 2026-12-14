@@ -1,6 +1,6 @@
 {
   "name": "tauri-plugin-mihomo-api",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "license": "GPL-3.0-only",
   "author": "oomeow",
   "description": "Tauri plugin for invoke Mihomo API",
