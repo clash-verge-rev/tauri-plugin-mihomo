@@ -15,11 +15,12 @@ name = "mihomo_api_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "3.0.0-alpha.4", features = [] }
 
 [dependencies]
 formatjson = "0.3.1"
-tauri = { version = "2", features = [] }
+tauri = { version = "3.0.0-alpha.6", features = [] }
+tauri-runtime-wry = "3.0.0-alpha.6"
 tauri-plugin-mihomo = { path = "../../../" }
 log = "0.4"
 env_logger = "0.11"
